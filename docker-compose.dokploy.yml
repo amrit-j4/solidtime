@@ -1,0 +1,153 @@
+name: solidtime
+
+# Dokploy deployment (Compose service, source: this repo, compose path: ./docker-compose.dokploy.yml).
+# - The image is built from this repo with docker/dokploy/Dockerfile (composer + vite build included).
+# - No published host ports: add the domain in Dokploy's Domains tab -> service "app", port 8000.
+# - Secrets come from Dokploy's Environment tab (see docker/dokploy/README.md).
+
+x-solidtime: &solidtime
+  build:
+    context: .
+    dockerfile: docker/dokploy/Dockerfile
+  image: solidtime-dokploy:latest
+  restart: unless-stopped
+  networks:
+    - internal
+  volumes:
+    - app_storage:/var/www/html/storage
+  environment: &solidtime-env
+    APP_NAME: ${APP_NAME:-solidtime}
+    VITE_APP_NAME: ${APP_NAME:-solidtime}
+    APP_ENV: production
+    APP_DEBUG: "false"
+    APP_URL: ${APP_URL:?set APP_URL, e.g. https://clock.example.com}
+    APP_KEY: ${APP_KEY:?set APP_KEY (base64:... 32 random bytes)}
+    APP_FORCE_HTTPS: "true"
+    APP_ENABLE_REGISTRATION: ${APP_ENABLE_REGISTRATION:-on}
+    SUPER_ADMINS: ${SUPER_ADMINS:-}
+    TRUSTED_PROXIES: "0.0.0.0/0,2000:0:0:0:0:0:0:0/3"
+    LOG_CHANNEL: stderr
+    LOG_LEVEL: ${LOG_LEVEL:-warning}
+    DB_CONNECTION: pgsql
+    DB_HOST: database
+    DB_PORT: "5432"
+    DB_DATABASE: ${DB_DATABASE:-solidtime}
+    DB_USERNAME: ${DB_USERNAME:-solidtime}
+    DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    CACHE_DRIVER: file
+    SESSION_DRIVER: database
+    QUEUE_CONNECTION: database
+    FILESYSTEM_DISK: local
+    PUBLIC_FILESYSTEM_DISK: public
+    GOTENBERG_URL: http://gotenberg:3000
+    MAIL_MAILER: ${MAIL_MAILER:-log}
+    MAIL_HOST: ${MAIL_HOST:-}
+    MAIL_PORT: ${MAIL_PORT:-587}
+    MAIL_USERNAME: ${MAIL_USERNAME:-}
+    MAIL_PASSWORD: ${MAIL_PASSWORD:-}
+    MAIL_ENCRYPTION: ${MAIL_ENCRYPTION:-tls}
+    MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:-no-reply@example.com}
+    MAIL_FROM_NAME: ${APP_NAME:-solidtime}
+    MAIL_REPLY_TO_ADDRESS: ${MAIL_FROM_ADDRESS:-no-reply@example.com}
+    MAIL_REPLY_TO_NAME: ${APP_NAME:-solidtime}
+    # Passport keys live on the storage volume (created once by the "init" service).
+    INERTIA_SSR_ENABLED: "false"
+
+services:
+  init:
+    <<: *solidtime
+    restart: "no"
+    # Generates the Passport (OAuth/API token) key pair once; it persists on the storage volume.
+    command: ["sh", "-c", "test -f storage/oauth-private.key || php artisan passport:keys --no-interaction"]
+    depends_on:
+      database:
+        condition: service_healthy
+
+  app:
+    <<: *solidtime
+    networks:
+      - internal
+      - dokploy-network
+    expose:
+      - "8000"
+    environment:
+      <<: *solidtime-env
+      CONTAINER_MODE: http
+      AUTO_DB_MIGRATE: "true"
+    healthcheck:
+      test: ["CMD", "healthcheck"]
+      start_period: 60s
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    depends_on:
+      database:
+        condition: service_healthy
+      gotenberg:
+        condition: service_started
+      init:
+        condition: service_completed_successfully
+
+  scheduler:
+    <<: *solidtime
+    environment:
+      <<: *solidtime-env
+      CONTAINER_MODE: scheduler
+    healthcheck:
+      test: ["CMD", "healthcheck"]
+      start_period: 30s
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    depends_on:
+      app:
+        condition: service_healthy
+
+  queue:
+    <<: *solidtime
+    environment:
+      <<: *solidtime-env
+      CONTAINER_MODE: worker
+      WORKER_COMMAND: php /var/www/html/artisan queue:work
+    healthcheck:
+      test: ["CMD", "healthcheck"]
+      start_period: 30s
+      interval: 60s
+      timeout: 10s
+      retries: 3
+    depends_on:
+      app:
+        condition: service_healthy
+
+  database:
+    image: postgres:15
+    restart: unless-stopped
+    networks:
+      - internal
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-solidtime}
+      POSTGRES_USER: ${DB_USERNAME:-solidtime}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD}
+    volumes:
+      - database_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      start_period: 10s
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    restart: unless-stopped
+    networks:
+      - internal
+
+volumes:
+  app_storage:
+  database_data:
+
+networks:
+  internal:
+  dokploy-network:
+    external: true
